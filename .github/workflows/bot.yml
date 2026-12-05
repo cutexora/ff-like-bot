@@ -1,0 +1,60 @@
+# YAML - GitHub Actions workflow to run the FF like bot 24/7 for free.
+# NOTE: keep this repo PUBLIC so Actions minutes stay free/unlimited.
+# Tokens are NOT stored here; the user uploads the token json file to the bot.
+name: FF Like Bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Watchdog: restart every 6 hours in case the self re-dispatch fails.
+    - cron: "0 */6 * * *"
+
+# Prevent overlapping runs (Telegram allows only one getUpdates consumer,
+# a second instance would fail with 409 Conflict).
+concurrency:
+  group: ff-like-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_WATERMARK: ${{ vars.BOT_WATERMARK || '@CUTEXORA' }}
+          # ~5h40m: stop gracefully before the 355 min job timeout.
+          RUN_MS: "20400000"
+          PYTHONUNBUFFERED: "1"
+        run: python bot.py
+
+      # Re-dispatch the next run immediately for near-zero downtime.
+      # Uses the GH_PAT secret (classic PAT with "workflow" scope).
+      - name: Re-dispatch next run
+        if: ${{ always() }}
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -z "${GH_PAT}" ]; then
+            echo "GH_PAT not set - skipping re-dispatch (6h schedule will restart)."
+            exit 0
+          fi
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${GH_PAT}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "Re-dispatch requested."

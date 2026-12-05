@@ -1,0 +1,5 @@
+python-telegram-bot==22.8
+aiohttp
+requests
+pycryptodome
+protobuf>=4.25.1
