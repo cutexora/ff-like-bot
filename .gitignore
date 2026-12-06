@@ -5,3 +5,6 @@ venv/
 .env
 *.log
 token_*.json
+token_*.json.tmp
+users.json
+users.json.tmp

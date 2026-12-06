@@ -1,6 +1,6 @@
 # YAML - GitHub Actions workflow to run the FF like bot 24/7 for free.
 # NOTE: keep this repo PUBLIC so Actions minutes stay free/unlimited.
-# Tokens are NOT stored here; the user uploads the token json file to the bot.
+# Token files and users.json are restored from Actions cache, never committed.
 name: FF Like Bot
 
 on:
@@ -32,9 +32,20 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore bot state
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            token_*.json
+            users.json
+          key: ff-bot-state-${{ github.run_id }}
+          restore-keys: |
+            ff-bot-state-
+
       - name: Run bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
           BOT_WATERMARK: ${{ vars.BOT_WATERMARK || '@CUTEXORA' }}
           # ~5h40m: stop gracefully before the 355 min job timeout.
           RUN_MS: "20400000"
@@ -58,3 +69,12 @@ jobs:
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" \
             -d '{"ref":"main"}'
           echo "Re-dispatch requested."
+
+      - name: Save bot state
+        if: ${{ always() }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            token_*.json
+            users.json
+          key: ff-bot-state-${{ github.run_id }}
