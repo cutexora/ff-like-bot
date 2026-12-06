@@ -1,6 +1,8 @@
 # YAML - GitHub Actions workflow to run the FF like bot 24/7 for free.
 # NOTE: keep this repo PUBLIC so Actions minutes stay free/unlimited.
-# Token files and users.json are restored from Actions cache, never committed.
+# Runtime token files and users.json live in the private state repo:
+#   cutexora/ff-like-bot-state
+# Actions cache is kept only as a fallback during migration/recovery.
 name: FF Like Bot
 
 on:
@@ -23,6 +25,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Checkout private state
+        uses: actions/checkout@v4
+        with:
+          repository: cutexora/ff-like-bot-state
+          token: ${{ secrets.GH_PAT }}
+          path: .state
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -32,7 +41,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore bot state
+      - name: Restore cache fallback
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -41,6 +50,17 @@ jobs:
           key: ff-bot-state-${{ github.run_id }}
           restore-keys: |
             ff-bot-state-
+
+      - name: Restore private state
+        run: |
+          set -euo pipefail
+          if [ -d .state/.git ]; then
+            cp -f .state/token_*.json . 2>/dev/null || true
+            cp -f .state/users.json . 2>/dev/null || true
+            echo "Private state restored."
+          else
+            echo "Private state not available; using cache fallback."
+          fi
 
       - name: Run bot
         env:
@@ -51,6 +71,28 @@ jobs:
           RUN_MS: "20400000"
           PYTHONUNBUFFERED: "1"
         run: python bot.py
+
+      - name: Save private state
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          if [ ! -d .state/.git ]; then
+            echo "Private state repo missing; cannot save."
+            exit 1
+          fi
+          cp -f token_*.json .state/ 2>/dev/null || true
+          cp -f users.json .state/ 2>/dev/null || true
+          cd .state
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No private state changes."
+            exit 0
+          fi
+          git commit -m "Update bot state"
+          git push
+          echo "Private state saved."
 
       # Re-dispatch the next run immediately for near-zero downtime.
       # Uses the GH_PAT secret (classic PAT with "workflow" scope).
@@ -70,7 +112,7 @@ jobs:
             -d '{"ref":"main"}'
           echo "Re-dispatch requested."
 
-      - name: Save bot state
+      - name: Save cache fallback
         if: ${{ always() }}
         uses: actions/cache/save@v4
         with:
