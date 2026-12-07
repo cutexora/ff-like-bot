@@ -243,10 +243,52 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def like_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args or []
+    if len(args) >= 2:
+        server_raw, uid = args[0], args[1].strip()
+        try:
+            server = token_engine.normalize_server(server_raw)
+        except token_engine.TokenError:
+            await update.effective_message.reply_text(
+                "❌ Invalid server. Example: <code>/like IND 123456789</code>",
+                parse_mode="HTML",
+            )
+            return ConversationHandler.END
+        if not uid.isdigit() or not (5 <= len(uid) <= 15):
+            await update.effective_message.reply_text(
+                "❌ Invalid UID. Sirf 5-15 digit numbers bhejo.\n"
+                "Example: <code>/like IND 123456789</code>",
+                parse_mode="HTML",
+            )
+            return ConversationHandler.END
+        refresh_tokens()
+        tokens = TOKENS.get(server) or []
+        if not tokens:
+            await update.effective_message.reply_text(busy_text(is_admin(update)), parse_mode="HTML")
+            return ConversationHandler.END
+        context.user_data.clear()
+        remember_user(update, server=server)
+        await process_like(update, server, uid, tokens)
+        return ConversationHandler.END
+
+    if len(args) == 1:
+        try:
+            server = token_engine.normalize_server(args[0])
+        except token_engine.TokenError:
+            await update.effective_message.reply_text(
+                "❌ Usage: <code>/like IND 123456789</code>",
+                parse_mode="HTML",
+            )
+            return ConversationHandler.END
+        context.user_data.clear()
+        remember_user(update)
+        return await select_like_server(update, context, server)
+
     if not is_admin(update):
         remember_user(update)
         await update.effective_message.reply_text(
-            "🌍 Server command bhejo, jaise /IND ya /BR.\n"
+            "⚡ <b>Quick Like:</b> <code>/like IND 123456789</code>\n"
+            "🌍 Ya server command bhejo, jaise /IND ya /BR.\n"
             "Phir Game UID bhejo.",
             parse_mode="HTML",
             reply_markup=server_keyboard(),
@@ -256,7 +298,8 @@ async def like_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     remember_user(update)
     await update.effective_message.reply_text(
         "👑 <b>Admin Like</b>\n"
-        "🌍 Server chuno, phir Game UID bhejo.",
+        "⚡ Quick: <code>/like IND 123456789</code>\n"
+        "🌍 Ya server chuno, phir Game UID bhejo.",
         parse_mode="HTML",
         reply_markup=server_keyboard(admin=True),
     )
@@ -348,15 +391,36 @@ async def process_like(update: Update, server: str, uid: str, tokens: list[dict[
     base = int(data.get("LikesbeforeCommand", 0) or 0)
     added = int(data.get("LikesGivenByAPI", 0) or 0)
     after = int(data.get("LikesafterCommand", base + added) or 0)
-    header = (
-        "✅ 𝗟𝗜𝗞𝗘 𝗦𝗘𝗡𝗗 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟!"
-        if str(data.get("status")) == "1"
-        else "⚠️ 𝗔𝗟𝗥𝗘𝗔𝗗𝗬 𝗟𝗜𝗞𝗘 𝗦𝗘𝗡𝗧!"
+    status = str(data.get("status"))
+    if status == "1":
+        header = "✅ 𝗟𝗜𝗞𝗘 𝗦𝗘𝗡𝗗 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟!"
+    elif status == "4":
+        header = "❌ 𝗣𝗥𝗢𝗙𝗜𝗟𝗘 𝗖𝗛𝗘𝗖𝗞 𝗙𝗔𝗜𝗟𝗘𝗗!"
+    else:
+        header = "⚠️ 𝗟𝗜𝗞𝗘 𝗡𝗔𝗛𝗜 𝗟𝗔𝗚𝗔!"
+
+    diagnostics = (
+        "\n\n🔧 <b>Debug:</b> "
+        f"tokens={int(data.get('tokens_used', 0) or 0)} "
+        f"api_ok={int(data.get('api_ok', 0) or 0)} "
+        f"unauth={int(data.get('api_unauth', 0) or 0)} "
+        f"rate={int(data.get('api_rate', 0) or 0)} "
+        f"bad={int(data.get('api_bad', 0) or 0)} "
+        f"timeout={int(data.get('api_timeout', 0) or 0)} "
+        f"error={int(data.get('api_error', 0) or 0)}"
     )
+    if status == "4":
+        diagnostics += "\n<i>UID/server galat ho sakta hai, ya token expired hai.</i>"
+    elif status == "2" and int(data.get("api_ok", 0) or 0) == 0:
+        diagnostics += "\n<i>Like request fail hui; token/region check karo.</i>"
+    elif status == "2":
+        diagnostics += "\n<i>Is account ne is UID ko aaj pehle hi like diya hai.</i>"
+
     remember_user(update, server=server, uid=uid, likes=added, count_use=True)
     await status_msg.edit_text(
         build_result(header, player_name, server, uid, base, added, after)
-        + "\n\n🔄 <i>Dobara like ke liye /start bhejo.</i>",
+        + diagnostics
+        + "\n\n🔄 <i>Naya UID try karo ya /like IND UID bhejo.</i>",
         parse_mode="HTML",
     )
 
@@ -563,7 +627,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/uid_pass - guest UID + password se token banao\n"
             "/users - bot use karne wale sab users\n"
             "/acc - server wise accounts count\n"
-            "/like - server choose karke like bhejo\n\n"
+            "/like - server choose karke like bhejo\n"
+            "⚡ Quick: /like IND 123456789\n\n"
             + server_lines()
             + "\n\n🆔 /IND bhejo, phir Game UID bhejo.\n"
             "/cancel - cancel\n"

@@ -154,7 +154,7 @@ def decode_protobuf_profile_info(binary_data):
         return None
 
 
-def fetch_profile_info(encrypted_profile_payload, server_name, tokens, attempts=3):
+def fetch_profile_info(encrypted_profile_payload, server_name, tokens, attempts=5):
     for token_dict in tokens[:attempts]:
         info = make_profile_check_request(encrypted_profile_payload, server_name, token_dict)
         if info is not None and hasattr(info, "AccountInfo"):
@@ -176,27 +176,61 @@ async def give_likes(uid, server_name, all_tokens):
         fetch_profile_info, enc, server_name, all_tokens
     )
     before = 0
+    profile_ok = False
+    actual_uid = int(uid)
+    nickname = "N/A"
     if before_info is not None and hasattr(before_info, "AccountInfo"):
         before = int(before_info.AccountInfo.Likes)
+        actual_uid = int(before_info.AccountInfo.UID or uid)
+        if before_info.AccountInfo.PlayerNickname:
+            nickname = str(before_info.AccountInfo.PlayerNickname)
+        profile_ok = True
 
     like_url = f"https://{server_host(server_name)}/LikeProfile"
+    results = []
     if tokens_batch:
-        await send_likes_with_token_batch(uid, server_name, like_url, tokens_batch)
+        results = await send_likes_with_token_batch(uid, server_name, like_url, tokens_batch)
+
+    api_counts = {"ok": 0, "unauth": 0, "rate": 0, "bad": 0, "timeout": 0, "error": 0, "other": 0}
+    for result in results:
+        if isinstance(result, Exception):
+            api_counts["error"] += 1
+            continue
+        status_code = int(result)
+        if status_code == 200:
+            api_counts["ok"] += 1
+        elif status_code in (401, 403):
+            api_counts["unauth"] += 1
+        elif status_code == 429:
+            api_counts["rate"] += 1
+        elif status_code in (400, 404):
+            api_counts["bad"] += 1
+        elif status_code in (997, 998, 999):
+            api_counts["timeout"] += 1
+        else:
+            api_counts["other"] += 1
 
     after_info = await asyncio.to_thread(
         fetch_profile_info, enc, server_name, all_tokens
     )
     after = before
-    actual_uid = int(uid)
-    nickname = "N/A"
+    after_ok = False
     if after_info is not None and hasattr(after_info, "AccountInfo"):
         after = int(after_info.AccountInfo.Likes)
-        actual_uid = int(after_info.AccountInfo.UID)
+        actual_uid = int(after_info.AccountInfo.UID or actual_uid)
         if after_info.AccountInfo.PlayerNickname:
             nickname = str(after_info.AccountInfo.PlayerNickname)
+        after_ok = True
 
     increment = after - before
-    status = 1 if increment > 0 else (2 if increment == 0 else 3)
+    if not profile_ok and not after_ok:
+        status = 4
+    elif increment > 0:
+        status = 1
+    elif increment == 0:
+        status = 2
+    else:
+        status = 3
 
     return {
         "LikesGivenByAPI": increment,
@@ -206,4 +240,11 @@ async def give_likes(uid, server_name, all_tokens):
         "UID": actual_uid,
         "status": status,
         "tokens_used": len(tokens_batch),
+        "api_ok": api_counts["ok"],
+        "api_unauth": api_counts["unauth"],
+        "api_rate": api_counts["rate"],
+        "api_bad": api_counts["bad"],
+        "api_timeout": api_counts["timeout"],
+        "api_error": api_counts["error"] + api_counts["other"],
+        "profile_ok": profile_ok or after_ok,
     }
