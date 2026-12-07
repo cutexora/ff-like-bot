@@ -1,8 +1,6 @@
 # YAML - GitHub Actions workflow to run the FF like bot 24/7 for free.
-# NOTE: keep this repo PUBLIC so Actions minutes stay free/unlimited.
-# Runtime token files and users.json live in the private state repo:
-#   cutexora/ff-like-bot-state
-# Actions cache is kept only as a fallback during migration/recovery.
+# Runtime state (token_*.json, token/, users.json) is committed to this repo.
+# Keep this repo PUBLIC so Actions minutes stay free.
 name: FF Like Bot
 
 on:
@@ -10,6 +8,10 @@ on:
   schedule:
     # Watchdog: restart every 6 hours in case the self re-dispatch fails.
     - cron: "0 */6 * * *"
+
+permissions:
+  contents: write
+  actions: write
 
 # Prevent overlapping runs (Telegram allows only one getUpdates consumer,
 # a second instance would fail with 409 Conflict).
@@ -25,13 +27,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Checkout private state
-        uses: actions/checkout@v4
-        with:
-          repository: cutexora/ff-like-bot-state
-          token: ${{ secrets.GH_PAT }}
-          path: .state
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -40,27 +35,6 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
-
-      - name: Restore cache fallback
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            token_*.json
-            users.json
-          key: ff-bot-state-${{ github.run_id }}
-          restore-keys: |
-            ff-bot-state-
-
-      - name: Restore private state
-        run: |
-          set -euo pipefail
-          if [ -d .state/.git ]; then
-            cp -f .state/token_*.json . 2>/dev/null || true
-            cp -f .state/users.json . 2>/dev/null || true
-            echo "Private state restored."
-          else
-            echo "Private state not available; using cache fallback."
-          fi
 
       - name: Run bot
         env:
@@ -72,51 +46,36 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: python bot.py
 
-      - name: Save private state
+      - name: Save state to repo
         if: ${{ always() }}
         run: |
           set -euo pipefail
-          if [ ! -d .state/.git ]; then
-            echo "Private state repo missing; cannot save."
-            exit 1
-          fi
-          cp -f token_*.json .state/ 2>/dev/null || true
-          cp -f users.json .state/ 2>/dev/null || true
-          cd .state
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           if git diff --cached --quiet; then
-            echo "No private state changes."
+            echo "No state changes."
             exit 0
           fi
           git commit -m "Update bot state"
-          git push
-          echo "Private state saved."
+          git push origin HEAD:main
+          echo "State saved to repo."
 
       # Re-dispatch the next run immediately for near-zero downtime.
-      # Uses the GH_PAT secret (classic PAT with "workflow" scope).
       - name: Re-dispatch next run
         if: ${{ always() }}
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ -z "${GH_PAT}" ]; then
-            echo "GH_PAT not set - skipping re-dispatch (6h schedule will restart)."
+          TOKEN="${GH_PAT:-$GITHUB_TOKEN}"
+          if [ -z "${TOKEN}" ]; then
+            echo "No dispatch token available - 6h schedule will restart."
             exit 0
           fi
           curl -sS -X POST \
-            -H "Authorization: Bearer ${GH_PAT}" \
+            -H "Authorization: Bearer ${TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" \
             -d '{"ref":"main"}'
           echo "Re-dispatch requested."
-
-      - name: Save cache fallback
-        if: ${{ always() }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            token_*.json
-            users.json
-          key: ff-bot-state-${{ github.run_id }}

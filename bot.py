@@ -33,6 +33,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 WATERMARK = os.environ.get("BOT_WATERMARK", "@CUTEXORA")
 VALID_SERVERS = token_engine.VALID_SERVERS
 LIKE_SERVER, GAME_UID, ADMIN_INPUT, TOKEN_SERVER = range(4)
+ADD_SERVER = 4
+USER_COOLDOWN_SECONDS = 24 * 60 * 60
 
 BASE_DIR = Path(__file__).resolve().parent
 USERS_FILE = BASE_DIR / "users.json"
@@ -137,6 +139,42 @@ def remember_user(
     save_users()
 
 
+def _user_record(update: Update) -> dict | None:
+    user = update.effective_user
+    if not user:
+        return None
+    return USERS.get(str(user.id))
+
+
+def cooldown_remaining(update: Update) -> int:
+    record = _user_record(update)
+    if not record:
+        return 0
+    try:
+        last_like = float(record.get("last_like_at") or 0)
+    except Exception:
+        last_like = 0
+    elapsed = time.time() - last_like
+    return max(0, int(USER_COOLDOWN_SECONDS - elapsed))
+
+
+def set_like_cooldown(update: Update, server: str, uid: str) -> None:
+    record = _user_record(update)
+    if not record:
+        return
+    record["last_like_at"] = time.time()
+    record["last_like_server"] = server
+    record["last_like_uid"] = uid
+    save_users()
+
+
+def format_remaining(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}h {minutes:02d}m {secs:02d}s"
+
+
 def server_keyboard(admin: bool = False, prefix: str = "like") -> InlineKeyboardMarkup:
     rows = []
     for code in VALID_SERVERS:
@@ -151,7 +189,11 @@ def server_lines() -> str:
     lines = ["🌍 <b>Available Server</b>"]
     for code in VALID_SERVERS:
         info = token_engine.SERVER_INFO[code]
-        lines.append(f"{info['flag']} <b>/{code}</b> - {info['name']}")
+        accounts = len(TOKENS.get(code, []))
+        if accounts:
+            lines.append(f"{info['flag']} <b>{info['name']}</b>")
+        else:
+            lines.append(f"{info['flag']} <b>{info['name']}</b> — <i>Under Maintenance</i>")
     return "\n".join(lines)
 
 
@@ -162,8 +204,8 @@ def welcome_text(name: str) -> str:
         "🔥 <b>FREE FIRE LIKE BOT</b>\n"
         "✅ 100% FREE • Fast • Private & Group\n\n"
         + server_lines()
-        + "\n\n👇 Server button dabao ya command bhejo.\n"
-        "🆔 Uske baad Game UID (numbers only) bhejo.\n"
+        + "\n\n⚡ Like: <code>/like IND 123456789</code>\n"
+        "➕ Add account: send a <code>.dat</code> file or <code>/jwt JWT</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         f"💧 {WATERMARK}"
     )
@@ -172,22 +214,22 @@ def welcome_text(name: str) -> str:
 def ask_uid_text(server: str) -> str:
     info = token_engine.SERVER_INFO[server]
     return (
-        "🆔 <b>Ab Game UID bhejo</b>\n"
+        "🆔 <b>Send the Game UID now</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🌍 <b>Server:</b> {info['flag']} {server} - {info['name']}\n"
-        "<i>Sirf numbers bhejo. Game UID, account UID nahi.</i>"
+        f"🌍 <b>Server:</b> {info['flag']} {info['name']}\n"
+        "<i>Numbers only. This is the Game UID, not the account UID.</i>"
     )
 
 
 def busy_text(admin: bool = False) -> str:
     if admin:
         return (
-            "⚠️ <b>Is server ke liye token nahi hai.</b>\n"
-            "Admin /token ya /uid_pass se token add karo."
+            "⚠️ <b>No token is available for this server.</b>\n"
+            "Add one by sending a <code>.dat</code> file or <code>/jwt JWT</code>."
         )
     return (
-        "⚠️ <b>Ye server abhi available nahi hai.</b>\n"
-        "Thodi der baad try karo ya dusra server chuno."
+        "⚠️ <b>This server is under maintenance.</b>\n"
+        "Please try again later or choose another server."
     )
 
 
@@ -233,77 +275,64 @@ def build_error(detail: str) -> str:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     remember_user(update)
+    refresh_tokens()
     name = update.effective_user.first_name if update.effective_user else "Player"
     await update.effective_message.reply_text(
         welcome_text(name),
         parse_mode="HTML",
-        reply_markup=server_keyboard(),
     )
-    return LIKE_SERVER
+    return ConversationHandler.END
 
 
 async def like_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
-    if len(args) >= 2:
-        server_raw, uid = args[0], args[1].strip()
-        try:
-            server = token_engine.normalize_server(server_raw)
-        except token_engine.TokenError:
-            await update.effective_message.reply_text(
-                "❌ Invalid server. Example: <code>/like IND 123456789</code>",
-                parse_mode="HTML",
-            )
-            return ConversationHandler.END
-        if not uid.isdigit() or not (5 <= len(uid) <= 15):
-            await update.effective_message.reply_text(
-                "❌ Invalid UID. Sirf 5-15 digit numbers bhejo.\n"
-                "Example: <code>/like IND 123456789</code>",
-                parse_mode="HTML",
-            )
-            return ConversationHandler.END
-        refresh_tokens()
-        tokens = TOKENS.get(server) or []
-        if not tokens:
-            await update.effective_message.reply_text(busy_text(is_admin(update)), parse_mode="HTML")
-            return ConversationHandler.END
-        context.user_data.clear()
-        remember_user(update, server=server)
-        await process_like(update, server, uid, tokens)
+    if len(args) != 2:
+        await update.effective_message.reply_text(
+            "❌ Usage: <code>/like SERVER UID</code>\n"
+            "Example: <code>/like IND 123456789</code>",
+            parse_mode="HTML",
+        )
         return ConversationHandler.END
 
-    if len(args) == 1:
-        try:
-            server = token_engine.normalize_server(args[0])
-        except token_engine.TokenError:
+    server_raw, uid = args[0], args[1].strip()
+    try:
+        server = token_engine.normalize_server(server_raw)
+    except token_engine.TokenError:
+        await update.effective_message.reply_text(
+            "❌ Invalid server. Example: <code>/like IND 123456789</code>",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+    if not uid.isdigit() or not (5 <= len(uid) <= 15):
+        await update.effective_message.reply_text(
+            "❌ Invalid UID. Send 5-15 digits only.\n"
+            "Example: <code>/like IND 123456789</code>",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    refresh_tokens()
+    tokens = TOKENS.get(server) or []
+    if not tokens:
+        await update.effective_message.reply_text(busy_text(is_admin(update)), parse_mode="HTML")
+        return ConversationHandler.END
+
+    admin_user = is_admin(update)
+    remember_user(update)
+    if not admin_user:
+        remaining = cooldown_remaining(update)
+        if remaining > 0:
             await update.effective_message.reply_text(
-                "❌ Usage: <code>/like IND 123456789</code>",
+                "⏳ <b>24-hour limit reached.</b>\n"
+                f"Try again in <b>{format_remaining(remaining)}</b>.",
                 parse_mode="HTML",
             )
             return ConversationHandler.END
-        context.user_data.clear()
-        remember_user(update)
-        return await select_like_server(update, context, server)
 
-    if not is_admin(update):
-        remember_user(update)
-        await update.effective_message.reply_text(
-            "⚡ <b>Quick Like:</b> <code>/like IND 123456789</code>\n"
-            "🌍 Ya server command bhejo, jaise /IND ya /BR.\n"
-            "Phir Game UID bhejo.",
-            parse_mode="HTML",
-            reply_markup=server_keyboard(),
-        )
-        return LIKE_SERVER
-    context.user_data.clear()
-    remember_user(update)
-    await update.effective_message.reply_text(
-        "👑 <b>Admin Like</b>\n"
-        "⚡ Quick: <code>/like IND 123456789</code>\n"
-        "🌍 Ya server chuno, phir Game UID bhejo.",
-        parse_mode="HTML",
-        reply_markup=server_keyboard(admin=True),
-    )
-    return LIKE_SERVER
+    status = await process_like(update, server, uid, tokens)
+    if not admin_user and status in ("1", "2"):
+        set_like_cooldown(update, server, uid)
+    return ConversationHandler.END
 
 
 async def server_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -354,7 +383,7 @@ async def receive_uid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     uid = (message.text or "").strip()
     if not uid.isdigit() or not (5 <= len(uid) <= 15):
-        await message.reply_text("❌ Invalid UID. Sirf 5-15 digit numbers bhejo.")
+        await message.reply_text("❌ Invalid UID. Send 5-15 digits only.")
         return GAME_UID
 
     refresh_tokens()
@@ -393,11 +422,11 @@ async def process_like(update: Update, server: str, uid: str, tokens: list[dict[
     after = int(data.get("LikesafterCommand", base + added) or 0)
     status = str(data.get("status"))
     if status == "1":
-        header = "✅ 𝗟𝗜𝗞𝗘 𝗦𝗘𝗡𝗗 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟!"
+        header = "✅ 𝗟𝗜𝗞𝗘𝗦 𝗦𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟𝗟𝗬!"
     elif status == "4":
         header = "❌ 𝗣𝗥𝗢𝗙𝗜𝗟𝗘 𝗖𝗛𝗘𝗖𝗞 𝗙𝗔𝗜𝗟𝗘𝗗!"
     else:
-        header = "⚠️ 𝗟𝗜𝗞𝗘 𝗡𝗔𝗛𝗜 𝗟𝗔𝗚𝗔!"
+        header = "⚠️ 𝗟𝗜𝗞𝗘 𝗙𝗔𝗜𝗟𝗘𝗗!"
 
     diagnostics = (
         "\n\n🔧 <b>Debug:</b> "
@@ -410,36 +439,206 @@ async def process_like(update: Update, server: str, uid: str, tokens: list[dict[
         f"error={int(data.get('api_error', 0) or 0)}"
     )
     if status == "4":
-        diagnostics += "\n<i>UID/server galat ho sakta hai, ya token expired hai.</i>"
+        diagnostics += "\n<i>The UID or server may be wrong, or the token has expired.</i>"
     elif status == "2" and int(data.get("api_ok", 0) or 0) == 0:
-        diagnostics += "\n<i>Like request fail hui; token/region check karo.</i>"
+        diagnostics += "\n<i>The like request failed; check the token and region.</i>"
     elif status == "2":
-        diagnostics += "\n<i>Is account ne is UID ko aaj pehle hi like diya hai.</i>"
+        diagnostics += "\n<i>This account already liked this UID today.</i>"
 
     remember_user(update, server=server, uid=uid, likes=added, count_use=True)
     await status_msg.edit_text(
         build_result(header, player_name, server, uid, base, added, after)
         + diagnostics
-        + "\n\n🔄 <i>Naya UID try karo ya /like IND UID bhejo.</i>",
+        + "\n\n🔄 <i>Try a new UID or send /like IND UID.</i>",
         parse_mode="HTML",
     )
+    return status
+
+
+async def jwt_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    text = (message.text or "").strip()
+    parts = text.split(None, 1)
+    token = parts[1].strip() if len(parts) > 1 else ""
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    if not token:
+        await message.reply_text(
+            "❌ Usage: <code>/jwt JWT_TOKEN</code>",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+    try:
+        token_engine.decode_jwt_payload(token)
+    except token_engine.TokenError:
+        await message.reply_text(
+            "❌ Invalid JWT token.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    context.user_data["pending_add"] = {"kind": "token", "jwt": token}
+    await message.reply_text(
+        "🌍 <b>Choose the account server</b>\n"
+        "The JWT will be checked automatically.",
+        parse_mode="HTML",
+        reply_markup=server_keyboard(prefix="add"),
+    )
+    return ADD_SERVER
+
+
+async def receive_add_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    document = message.document
+    if not document:
+        await message.reply_text("❌ Send a <code>.dat</code> file.", parse_mode="HTML")
+        return ADD_SERVER
+    if document.file_size and document.file_size > 20 * 1024 * 1024:
+        await message.reply_text("❌ File is too large. Maximum size is 20 MB.")
+        return ADD_SERVER
+
+    try:
+        file = await document.get_file()
+        raw = bytes(await file.download_as_bytearray())
+        parsed = token_engine.parse_upload(raw, document.file_name)
+    except token_engine.TokenError as exc:
+        await message.reply_text(f"❌ {_esc(exc)}", parse_mode="HTML")
+        return ADD_SERVER
+    except Exception as exc:
+        logger.warning("file download failed: %s", exc)
+        await message.reply_text("❌ Could not read the file.")
+        return ADD_SERVER
+
+    kind = parsed.get("kind")
+    if kind == "guest":
+        context.user_data["pending_add"] = {
+            "kind": "guest",
+            "uid": parsed.get("uid"),
+            "password": parsed.get("password"),
+        }
+        label = "Guest account"
+    elif kind == "tokens":
+        tokens = parsed.get("tokens") or []
+        if not tokens:
+            await message.reply_text("❌ No token found in the file.")
+            return ADD_SERVER
+        context.user_data["pending_add"] = {
+            "kind": "token",
+            "jwt": tokens[0]["token"],
+        }
+        label = "JWT token"
+    else:
+        await message.reply_text("❌ Unsupported file.")
+        return ADD_SERVER
+
+    await message.reply_text(
+        f"✅ <b>{label} detected.</b>\n"
+        "🌍 Choose the account server.",
+        parse_mode="HTML",
+        reply_markup=server_keyboard(prefix="add"),
+    )
+    return ADD_SERVER
+
+
+async def cb_add_server(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    try:
+        server = token_engine.normalize_server(data.split(":", 1)[1])
+    except Exception:
+        await query.edit_message_text("❌ Invalid server.")
+        context.user_data.pop("pending_add", None)
+        return ConversationHandler.END
+
+    pending = context.user_data.get("pending_add")
+    if not isinstance(pending, dict):
+        await query.edit_message_text(
+            "⌛ Session expired. Send the <code>.dat</code> file or <code>/jwt JWT</code> again.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    info = token_engine.SERVER_INFO[server]
+    await query.edit_message_text(
+        f"⏳ <b>Adding account...</b>\n🌍 {info['flag']} {info['name']}",
+        parse_mode="HTML",
+    )
+
+    try:
+        if pending.get("kind") == "guest":
+            guest_uid = str(pending.get("uid") or "").strip()
+            guest_pass = str(pending.get("password") or "").strip()
+            tokens = await asyncio.to_thread(
+                token_engine.guest_to_tokens, guest_uid, guest_pass, server
+            )
+            if not tokens:
+                raise RuntimeError("Guest login did not return a JWT.")
+            jwt = tokens[0]["token"]
+        else:
+            guest_uid = ""
+            guest_pass = ""
+            jwt = str(pending.get("jwt") or "").strip()
+
+        game_uid = await asyncio.to_thread(token_engine.game_uid_from_jwt, jwt)
+        profile = await asyncio.to_thread(
+            ff_like.fetch_player_profile, game_uid, server, jwt
+        )
+        if not profile:
+            raise RuntimeError("Could not fetch the player profile.")
+        level = profile.get("level")
+        if level is None:
+            raise RuntimeError("Could not read the player level.")
+        level = int(level)
+        name = str(profile.get("nickname") or f"UID-{game_uid}")
+        game_uid = str(profile.get("account_id") or game_uid)
+
+        path = await asyncio.to_thread(
+            token_engine.save_account,
+            server, guest_uid, guest_pass, game_uid, name, level, jwt,
+        )
+        if level >= 8:
+            note = "✅ Eligible for likes. Token added."
+        else:
+            note = "📦 Below level 8. Account saved in Less8Lv."
+        await query.edit_message_text(
+            "✅ <b>Account added</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🌍 <b>Server:</b> {info['flag']} {info['name']}\n"
+            f"👤 <b>Name:</b> {_esc(name)}\n"
+            f"🎮 <b>Game UID:</b> <code>{_esc(game_uid)}</code>\n"
+            f"📈 <b>Level:</b> {level}\n"
+            f"📁 <b>Saved:</b> <code>{_esc(path.name)}</code>\n\n"
+            f"{note}",
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        logger.exception("account add failed")
+        await query.edit_message_text(
+            "❌ <b>Account add failed.</b>\n"
+            f"<code>{_esc(exc)}</code>",
+            parse_mode="HTML",
+        )
+    finally:
+        context.user_data.pop("pending_add", None)
+    return ConversationHandler.END
 
 
 async def token_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.effective_message.reply_text("❌ Ye command sirf admin ke liye hai.")
+        await update.effective_message.reply_text("❌ This command is for admins only.")
         return ConversationHandler.END
     context.user_data.clear()
     context.user_data["admin_mode"] = "token"
     await update.effective_message.reply_text(
-        "📄 <b>Token add karo</b>\n"
+        "📄 <b>Add Token</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
-        "1️⃣ Token JSON file document bhejo\n"
-        "2️⃣ Ya guest UID/password bhejo:\n"
+        "1️⃣ Send a token JSON file\n"
+        "2️⃣ Or send guest UID/password:\n"
         "<code>8529908641,CUTEXORA-WQSAHYBK73C6VGO62S6C7X</code>\n"
-        "3️⃣ <code>.dat</code> / <code>guest.json</code> file bhi chalegi\n"
+        "3️⃣ <code>.dat</code> / <code>guest.json</code> files also work\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
-        "Uske baad bot server choose karne ko bolega.",
+        "After that, choose the server.",
         parse_mode="HTML",
     )
     return ADMIN_INPUT
@@ -447,19 +646,19 @@ async def token_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def uid_pass_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.effective_message.reply_text("❌ Ye command sirf admin ke liye hai.")
+        await update.effective_message.reply_text("❌ This command is for admins only.")
         return ConversationHandler.END
     context.user_data.clear()
     context.user_data["admin_mode"] = "uidpass"
     await update.effective_message.reply_text(
-        "🔑 <b>Guest UID + Password bhejo</b>\n"
+        "🔑 <b>Send Guest UID + Password</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         "Format:\n"
         "<code>guest_uid,guest_password</code>\n\n"
         "Example:\n"
         "<code>8529908641,CUTEXORA-WQSAHYBK73C6VGO62S6C7X</code>\n\n"
-        "<i>Ye Game/Account UID nahi hai. Guest UID hai.</i>\n"
-        "Ya <code>.dat</code> / <code>guest.json</code> file bhejo.",
+        "<i>This is the Guest UID, not the Game/Account UID.</i>\n"
+        "Or send a <code>.dat</code> / <code>guest.json</code> file.",
         parse_mode="HTML",
     )
     return ADMIN_INPUT
@@ -467,16 +666,16 @@ async def uid_pass_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def receive_admin_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.effective_message.reply_text("❌ Ye sirf admin ke liye hai.")
+        await update.effective_message.reply_text("❌ This command is for admins only.")
         return ConversationHandler.END
 
     message = update.effective_message
     doc = message.document
     if doc is None:
-        await message.reply_text("❌ File document ke roop me bhejo.")
+        await message.reply_text("❌ Send the file as a document.")
         return ADMIN_INPUT
     if doc.file_size and doc.file_size > 20 * 1024 * 1024:
-        await message.reply_text("❌ File bahut badi hai (max 20MB).")
+        await message.reply_text("❌ File is too large (max 20MB).")
         return ADMIN_INPUT
 
     try:
@@ -488,18 +687,18 @@ async def receive_admin_file(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return ADMIN_INPUT
     except Exception as exc:
         logger.warning("admin file parse failed: %s", exc)
-        await message.reply_text("❌ File padhi nahi gayi. Dobara bhejo.")
+        await message.reply_text("❌ Could not read the file. Send it again.")
         return ADMIN_INPUT
 
     mode = context.user_data.get("admin_mode", "token")
     if mode == "uidpass" and parsed.get("kind") != "guest":
-        await message.reply_text("❌ Guest UID/password file chahiye, token file nahi.")
+        await message.reply_text("❌ A Guest UID/password file is required, not a token file.")
         return ADMIN_INPUT
 
     context.user_data["pending_upload"] = parsed
     context.user_data["admin_mode"] = mode
     await message.reply_text(
-        "🌍 <b>Ye data kis server ka hai?</b>\nServer choose karo:",
+        "🌍 <b>Which server is this data for?</b>\nChoose a server:",
         parse_mode="HTML",
         reply_markup=server_keyboard(admin=True, prefix="tserver"),
     )
@@ -508,7 +707,7 @@ async def receive_admin_file(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def receive_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.effective_message.reply_text("❌ Ye sirf admin ke liye hai.")
+        await update.effective_message.reply_text("❌ This command is for admins only.")
         return ConversationHandler.END
 
     text = (update.effective_message.text or "").strip()
@@ -525,7 +724,7 @@ async def receive_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     context.user_data["pending_upload"] = parsed
     await update.effective_message.reply_text(
-        "🌍 <b>Ye data kis server ka hai?</b>\nServer choose karo:",
+        "🌍 <b>Which server is this data for?</b>\nChoose a server:",
         parse_mode="HTML",
         reply_markup=server_keyboard(admin=True, prefix="tserver"),
     )
@@ -536,7 +735,7 @@ async def cb_token_server(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     if not is_admin(update):
-        await query.edit_message_text("❌ Ye sirf admin ke liye hai.")
+        await query.edit_message_text("❌ This command is for admins only.")
         return ConversationHandler.END
 
     server = (query.data or "").split(":", 1)[-1].upper()
@@ -548,12 +747,12 @@ async def cb_token_server(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     parsed = context.user_data.get("pending_upload")
     if not parsed:
-        await query.edit_message_text("❌ Session expire. /token dobara bhejo.")
+        await query.edit_message_text("❌ Session expired. Send /token again.")
         return ConversationHandler.END
 
     if parsed.get("kind") == "guest":
         await query.edit_message_text(
-            f"⏳ <b>Guest se token bana raha hoon...</b>\n🌍 {server}",
+            f"⏳ <b>Creating token from guest account...</b>\n🌍 {server}",
             parse_mode="HTML",
         )
         try:
@@ -568,8 +767,8 @@ async def cb_token_server(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.clear()
             context.user_data["admin_mode"] = "token"
             await query.edit_message_text(
-                "❌ <b>Token generate nahi hua.</b>\n"
-                "UID/password check karo ya /token dobara bhejo.\n"
+                "❌ <b>Token was not generated.</b>\n"
+                "Check the UID/password or send /token again.\n"
                 f"<i>{_esc(str(exc))}</i>",
                 parse_mode="HTML",
             )
@@ -577,7 +776,7 @@ async def cb_token_server(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         tokens = parsed.get("tokens") or []
         await query.edit_message_text(
-            f"💾 <b>Token save kar raha hoon...</b>\n🌍 {server}",
+            f"💾 <b>Saving token...</b>\n🌍 {server}",
             parse_mode="HTML",
         )
 
@@ -585,7 +784,7 @@ async def cb_token_server(update: Update, context: ContextTypes.DEFAULT_TYPE):
         path = token_engine.save_server_tokens(server, tokens)
     except Exception as exc:
         logger.warning("token save failed: %s", exc)
-        await query.edit_message_text("❌ Token save nahi hua. Dobara try karo.", parse_mode="HTML")
+        await query.edit_message_text("❌ Token could not be saved. Try again.", parse_mode="HTML")
         return ConversationHandler.END
 
     refresh_tokens()
@@ -595,7 +794,7 @@ async def cb_token_server(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ <b>{len(tokens)} token saved</b>\n"
         f"🌍 Server: <b>{server}</b>\n"
         f"📄 File: <code>{path.name}</code>\n"
-        "Ab users is server se like bhej sakte hain.",
+        "Users can now send likes from this server.",
         parse_mode="HTML",
     )
     return ConversationHandler.END
@@ -603,7 +802,7 @@ async def cb_token_server(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.effective_message.reply_text("❌ Cancelled. /start bhejo dobara shuru karne ke liye.")
+    await update.effective_message.reply_text("❌ Canceled. Send /start to begin again.")
     return ConversationHandler.END
 
 
@@ -619,38 +818,46 @@ def build_account_summary() -> str:
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     remember_user(update)
+    refresh_tokens()
+    user_help = (
+        "👤 <b>User Commands</b>\n"
+        "/start - Start the bot\n"
+        "/help - Show this help\n"
+        "/like IND 123456789 - Send likes to a Game UID\n"
+        "/jwt JWT - Add an account with a JWT token\n"
+        "📄 Send any <code>.dat</code> file to auto-add an account\n"
+        "⏳ Normal users can like one UID every 24 hours."
+    )
+    admin_help = (
+        "👑 <b>Admin Commands</b>\n"
+        "/acc - Account counts by server\n"
+        "/users - List bot users\n"
+        "/like IND 123456789 - Admin can like different UIDs\n"
+        "/jwt JWT - Add an account with a JWT token\n"
+        "📄 Send any <code>.dat</code> file to auto-add an account"
+    )
     if is_admin(update):
         text = (
-            "👑 <b>Admin Help</b>\n"
+            "📖 <b>Help</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━\n"
-            "/token - token file ya guest UID/pass add karo\n"
-            "/uid_pass - guest UID + password se token banao\n"
-            "/users - bot use karne wale sab users\n"
-            "/acc - server wise accounts count\n"
-            "/like - server choose karke like bhejo\n"
-            "⚡ Quick: /like IND 123456789\n\n"
+            f"{user_help}\n\n{admin_help}\n\n"
             + server_lines()
-            + "\n\n🆔 /IND bhejo, phir Game UID bhejo.\n"
-            "/cancel - cancel\n"
-            f"💧 {WATERMARK}"
+            + f"\n\n💧 {WATERMARK}"
         )
     else:
         text = (
-            "🔥 <b>How to use</b>\n"
+            "📖 <b>Help</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━\n"
+            f"{user_help}\n\n"
             + server_lines()
-            + "\n\n1️⃣ Server command bhejo, jaise /IND\n"
-            "2️⃣ Game UID (numbers only) bhejo\n"
-            "3️⃣ Likes aa jayenge\n\n"
-            "/cancel - cancel\n"
-            f"💧 {WATERMARK}"
+            + f"\n\n💧 {WATERMARK}"
         )
     await update.effective_message.reply_text(text, parse_mode="HTML")
 
 
 async def acc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.effective_message.reply_text("❌ Ye command sirf admin ke liye hai.")
+        await update.effective_message.reply_text("❌ This command is for admins only.")
         return ConversationHandler.END
     await update.effective_message.reply_text(build_account_summary(), parse_mode="HTML")
     return ConversationHandler.END
@@ -658,14 +865,14 @@ async def acc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.effective_message.reply_text("❌ Ye command sirf admin ke liye hai.")
+        await update.effective_message.reply_text("❌ This command is for admins only.")
         return ConversationHandler.END
 
     fresh = load_users()
     USERS.clear()
     USERS.update(fresh)
     if not USERS:
-        await update.effective_message.reply_text("👥 Abhi tak koi user nahi aaya.")
+        await update.effective_message.reply_text("👥 No users yet.")
         return ConversationHandler.END
 
     lines = [f"👥 <b>Total Users:</b> {len(USERS)}", "━━━━━━━━━━━━━━━━━━━━━"]
@@ -705,7 +912,9 @@ async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def fallback_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "👉 Server command bhejo, jaise /IND. /help se madad lo."
+        "👉 Like: /like IND 123456789\n"
+        "📄 Add account: send a .dat file or /jwt JWT\n"
+        "ℹ️ /help"
     )
 
 
@@ -735,45 +944,29 @@ def main():
         logger.warning("ADMIN_ID not set. Admin commands will be disabled.")
 
     app = Application.builder().token(token).post_init(post_init).build()
-    server_handlers = [CommandHandler(code.lower(), server_command) for code in VALID_SERVERS]
 
-    conversation = ConversationHandler(
+    add_conversation = ConversationHandler(
         entry_points=[
-            CommandHandler("start", start),
-            CommandHandler("like", like_cmd),
-            CommandHandler("token", token_cmd),
-            CommandHandler("uid_pass", uid_pass_cmd),
-            *server_handlers,
-            CallbackQueryHandler(cb_like_server, pattern=r"^like:[A-Z]+$"),
-            CallbackQueryHandler(cb_token_server, pattern=r"^tserver:[A-Z]+$"),
+            CommandHandler("jwt", jwt_cmd),
+            MessageHandler(filters.Document.ALL, receive_add_file),
         ],
         states={
-            LIKE_SERVER: [
-                CallbackQueryHandler(cb_like_server, pattern=r"^like:[A-Z]+$"),
-                *server_handlers,
-            ],
-            GAME_UID: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_uid),
-                *server_handlers,
-            ],
-            ADMIN_INPUT: [
-                MessageHandler(filters.Document.ALL, receive_admin_file),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_admin_text),
-            ],
-            TOKEN_SERVER: [
-                CallbackQueryHandler(cb_token_server, pattern=r"^tserver:[A-Z]+$"),
+            ADD_SERVER: [
+                CallbackQueryHandler(cb_add_server, pattern=r"^add:[A-Z]+$"),
             ],
         },
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start)],
         allow_reentry=True,
     )
 
+    app.add_handler(add_conversation)
+    app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("like", like_cmd))
     app.add_handler(CommandHandler("acc", acc_cmd))
     app.add_handler(CommandHandler("users", users_cmd))
     app.add_handler(CommandHandler("id", id_cmd))
     app.add_handler(CommandHandler("ping", ping_cmd))
-    app.add_handler(conversation)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, fallback_text))
     app.add_error_handler(on_error)
 

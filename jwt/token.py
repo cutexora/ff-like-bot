@@ -1,6 +1,7 @@
 # Python - token.py - Token parsing, guest conversion, and per-server token storage engine.
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
@@ -277,13 +278,13 @@ def parse_upload(raw: Any, file_name: str | None = None) -> dict[str, Any]:
             "server": detect_server_from_name(file_name),
         }
 
-    raise TokenError("File me valid token ya guest uid/password nahi mila.")
+    raise TokenError("No valid token or guest UID/password found in the file.")
 
 
 def parse_manual_guest(raw: Any) -> tuple[str, str]:
     guest = parse_guest_credentials(raw)
     if not guest:
-        raise TokenError("Guest UID/password format galat hai. Example: 8529908641,PASSWORD")
+        raise TokenError("Invalid guest UID/password format. Example: 8529908641,PASSWORD")
     return guest
 
 
@@ -292,21 +293,16 @@ def token_file_path(server: str, base_dir: Path | str = BASE_DIR) -> Path:
     return Path(base_dir) / f"token_{code.lower()}.json"
 
 
-def save_server_tokens(
-    server: str,
-    tokens: list[dict[str, str]],
-    base_dir: Path | str = BASE_DIR,
-) -> Path:
+def less8_file_path(server: str, base_dir: Path | str = BASE_DIR) -> Path:
     code = normalize_server(server)
-    normalized = normalize_tokens(tokens)
-    if not normalized:
-        raise TokenError("Save karne ke liye koi token nahi hai.")
+    return Path(base_dir) / "token" / "Less8Lv" / f"acc_{code}.json"
 
-    path = token_file_path(code, base_dir)
+
+def _write_json_atomic(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(
-        json.dumps(normalized, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     try:
@@ -318,7 +314,130 @@ def save_server_tokens(
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def save_server_tokens(
+    server: str,
+    tokens: list[dict[str, str]],
+    base_dir: Path | str = BASE_DIR,
+) -> Path:
+    code = normalize_server(server)
+    normalized = normalize_tokens(tokens)
+    if not normalized:
+        raise TokenError("No tokens to save.")
+
+    path = token_file_path(code, base_dir)
+    existing: list[dict[str, str]] = []
+    if path.exists():
+        try:
+            existing = normalize_tokens(json.loads(path.read_text(encoding="utf-8")))
+        except Exception:
+            existing = []
+    merged = normalize_tokens(existing + normalized)
+
+    _write_json_atomic(path, merged)
     return path
+
+
+def save_account(
+    server: str,
+    guest_uid: str,
+    guest_password: str,
+    game_uid: str,
+    name: str,
+    level: Any,
+    jwt: str,
+    base_dir: Path | str = BASE_DIR,
+) -> Path:
+    code = normalize_server(server)
+    try:
+        level_value = int(level or 0)
+    except Exception:
+        level_value = 0
+    jwt_text = str(jwt or "").strip()
+    if jwt_text.lower().startswith("bearer "):
+        jwt_text = jwt_text[7:].strip()
+    if not jwt_text:
+        raise TokenError("JWT is required.")
+    if level_value >= 8:
+        return save_server_tokens(code, [{"token": jwt_text}], base_dir)
+
+    path = less8_file_path(code, base_dir)
+    existing: list[dict[str, Any]] = []
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                existing = [item for item in loaded if isinstance(item, dict)]
+        except Exception:
+            existing = []
+    game_uid_text = str(game_uid or "").strip()
+    if game_uid_text:
+        existing = [
+            item for item in existing
+            if str(item.get("Gameuid") or "").strip() != game_uid_text
+        ]
+    existing.append(
+        {
+            "GuestUid": str(guest_uid or "").strip(),
+            "Pass": str(guest_password or "").strip(),
+            "Gameuid": game_uid_text,
+            "Name": str(name or "").strip(),
+            "lv": level_value,
+            "jwt": jwt_text,
+        }
+    )
+    _write_json_atomic(path, existing)
+    return path
+
+
+def decode_jwt_payload(jwt: str) -> dict[str, Any]:
+    jwt_text = str(jwt or "").strip()
+    if jwt_text.lower().startswith("bearer "):
+        jwt_text = jwt_text[7:].strip()
+    parts = jwt_text.split(".")
+    if len(parts) != 3:
+        raise TokenError("Invalid JWT.")
+    payload = parts[1]
+    payload += "=" * (-len(payload) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(payload.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise TokenError("Could not decode JWT payload.") from exc
+    if not isinstance(data, dict):
+        raise TokenError("Invalid JWT payload.")
+    return data
+
+
+def game_uid_from_jwt(jwt: str) -> str:
+    data = decode_jwt_payload(jwt)
+    keys = (
+        "account_id", "accountId", "uid", "game_uid", "gameUid",
+        "player_id", "playerId", "user_id", "userId", "sub",
+    )
+
+    def walk(value: Any) -> str | None:
+        if isinstance(value, dict):
+            for key in keys:
+                candidate = value.get(key)
+                if candidate is not None and str(candidate).strip().isdigit():
+                    return str(candidate).strip()
+            for nested in value.values():
+                found = walk(nested)
+                if found:
+                    return found
+        elif isinstance(value, list):
+            for nested in value:
+                found = walk(nested)
+                if found:
+                    return found
+        return None
+
+    found = walk(data)
+    if found:
+        return found
+    raise TokenError("Could not read game UID from JWT.")
 
 
 def load_server_tokens(base_dir: Path | str = BASE_DIR) -> dict[str, list[dict[str, str]]]:
@@ -572,7 +691,7 @@ def _guest_access_token(uid: str, password: str) -> dict[str, str]:
     except Exception:
         pass
 
-    raise TokenError("Guest login failed. UID/password check karo.")
+    raise TokenError("Guest login failed. Check the UID/password.")
 
 
 def _major_login_payload(access_token: str, open_id: str, server: str) -> bytes:
@@ -669,10 +788,10 @@ def _extract_jwt(response: bytes) -> str:
 
     jwt_value = (fields.get(8) or [None])[0]
     if not isinstance(jwt_value, (bytes, bytearray)):
-        raise TokenError("MajorLogin response me JWT nahi mila.")
+        raise TokenError("No JWT found in MajorLogin response.")
     jwt = bytes(jwt_value).decode("utf-8", errors="ignore").strip()
     if jwt.count(".") != 2:
-        raise TokenError("MajorLogin response invalid JWT.")
+        raise TokenError("Invalid JWT in MajorLogin response.")
     return jwt
 
 

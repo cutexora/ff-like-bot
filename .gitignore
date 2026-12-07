@@ -4,9 +4,7 @@ __pycache__/
 venv/
 .env
 *.log
-token_*.json
 token_*.json.tmp
-users.json
+token/**/*.tmp
 users.json.tmp
-
 .state/

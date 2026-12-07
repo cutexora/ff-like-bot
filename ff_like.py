@@ -154,6 +154,103 @@ def decode_protobuf_profile_info(binary_data):
         return None
 
 
+def _read_varint(data, pos):
+    value = 0
+    shift = 0
+    while pos < len(data):
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, pos
+        shift += 7
+    raise ValueError("truncated varint")
+
+
+def _parse_wire_message(data):
+    fields = {}
+    pos = 0
+    while pos < len(data):
+        key, pos = _read_varint(data, pos)
+        number = key >> 3
+        wire = key & 0x07
+        if number <= 0:
+            break
+        if wire == 0:
+            value, pos = _read_varint(data, pos)
+        elif wire == 1:
+            value = data[pos:pos + 8]
+            pos += 8
+        elif wire == 2:
+            length, pos = _read_varint(data, pos)
+            value = data[pos:pos + length]
+            pos += length
+        elif wire == 5:
+            value = data[pos:pos + 4]
+            pos += 4
+        else:
+            break
+        fields.setdefault(number, []).append(value)
+    return fields
+
+
+def decode_player_profile(binary_data):
+    try:
+        outer = _parse_wire_message(bytes(binary_data))
+        chunks = outer.get(1) or []
+        for chunk in chunks:
+            if not isinstance(chunk, (bytes, bytearray)):
+                continue
+            info = _parse_wire_message(bytes(chunk))
+            if 1 not in info:
+                continue
+
+            def number(field):
+                try:
+                    return int(info[field][0])
+                except Exception:
+                    return None
+
+            def text(field):
+                try:
+                    raw = info[field][0]
+                    return bytes(raw).decode("utf-8", errors="replace").strip() or None
+                except Exception:
+                    return None
+
+            return {
+                "account_id": number(1),
+                "nickname": text(3),
+                "region": text(5),
+                "level": number(6),
+                "xp": number(7),
+                "likes": number(21),
+            }
+    except Exception:
+        return None
+    return None
+
+
+def fetch_player_profile(uid, server_name, token_value):
+    token_text = str(token_value or "").strip()
+    if not token_text:
+        return None
+    url = f"https://{server_host(server_name)}/GetPlayerPersonalShow"
+    encrypted = enc_profile_check_payload(uid)
+    try:
+        response = requests.post(
+            url,
+            data=bytes.fromhex(encrypted),
+            headers=_request_headers(token_text),
+            verify=False,
+            timeout=10,
+        )
+        response.raise_for_status()
+        return decode_player_profile(response.content)
+    except Exception:
+        return None
+
+
 def fetch_profile_info(encrypted_profile_payload, server_name, tokens, attempts=5):
     for token_dict in tokens[:attempts]:
         info = make_profile_check_request(encrypted_profile_payload, server_name, token_dict)
