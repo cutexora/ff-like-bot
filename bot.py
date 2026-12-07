@@ -953,6 +953,8 @@ def main():
         states={
             ADD_SERVER: [
                 CallbackQueryHandler(cb_add_server, pattern=r"^add:[A-Z]+$"),
+                MessageHandler(filters.Document.ALL, receive_add_file),
+                CommandHandler("jwt", jwt_cmd),
             ],
         },
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start)],
